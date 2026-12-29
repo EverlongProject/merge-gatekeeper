@@ -64,6 +64,22 @@ func WithRequiredContexts(names string) Option {
 	}
 }
 
+// WithShortConfirmationContexts names statuses or check runs whose presence on
+// the ref, in any state, makes the status report ShortConfirmation.
+func WithShortConfirmationContexts(names string) Option {
+	return func(s *statusValidator) {
+		if len(names) == 0 {
+			return
+		}
+		contexts, errs := parseJobList("short confirmation contexts", names)
+		s.shortConfirmationContextsErrs = errs
+		if len(errs) != 0 {
+			return
+		}
+		s.shortConfirmationContexts = contexts
+	}
+}
+
 func parseJobList(label, names string) ([]string, []error) {
 	jobs := []string{}
 	errs := make([]error, 0)

@@ -28,6 +28,8 @@ var (
 	ignoredJobs                  string
 	requiredContexts             string
 	ignoreDynamicGitHubWorkflows bool
+	shortConfirmationContexts    string
+	shortConfirmationPolls       uint
 )
 
 func validateCmd() *cobra.Command {
@@ -54,6 +56,7 @@ func validateCmd() *cobra.Command {
 				status.WithGitHubRef(ghRef),
 				status.WithIgnoredJobs(ignoredJobs),
 				status.WithRequiredContexts(requiredContexts),
+				status.WithShortConfirmationContexts(shortConfirmationContexts),
 				status.WithIgnoreDynamicGitHubWorkflows(ignoreDynamicGitHubWorkflows),
 			)
 			if err != nil {
@@ -78,6 +81,8 @@ func validateCmd() *cobra.Command {
 
 	cmd.PersistentFlags().StringVarP(&ignoredJobs, "ignored", "i", "", "set ignored jobs (comma-separated list)")
 	cmd.PersistentFlags().StringVar(&requiredContexts, "required-contexts", "", "set statuses or check runs that must exist before success (comma-separated list)")
+	cmd.PersistentFlags().StringVar(&shortConfirmationContexts, "short-confirmation-contexts", "", "set statuses or check runs whose presence selects short-confirmation-polls (comma-separated list)")
+	cmd.PersistentFlags().UintVar(&shortConfirmationPolls, "short-confirmation-polls", 0, "set additional successful polls required after first green when a short confirmation context is present")
 	cmd.PersistentFlags().BoolVar(&ignoreDynamicGitHubWorkflows, "ignore-dynamic-github-workflows", true, "ignore check runs from GitHub-managed dynamic workflows")
 
 	return cmd
@@ -111,6 +116,9 @@ func doValidateCmd(ctx context.Context, logger logger, vs ...validators.Validato
 	if successConfirmationPolls == ^uint(0) {
 		return fmt.Errorf("success-confirmation-polls is too large")
 	}
+	if shortConfirmationPolls > successConfirmationPolls {
+		return fmt.Errorf("short-confirmation-polls (%d) must not be greater than success-confirmation-polls (%d)", shortConfirmationPolls, successConfirmationPolls)
+	}
 
 	invalT := ticker.NewInstantTicker(time.Duration(validateInvalSecond) * time.Second)
 	defer invalT.Stop()
@@ -123,14 +131,17 @@ func doValidateCmd(ctx context.Context, logger logger, vs ...validators.Validato
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-invalT.C():
-			var successCnt int
+			var successCnt, shortCnt int
 			for _, v := range vs {
-				ok, err := validate(ctx, v, logger)
+				ok, short, err := validate(ctx, v, logger)
 				if err != nil {
 					return err
 				}
 				if ok {
 					successCnt++
+				}
+				if short {
+					shortCnt++
 				}
 			}
 			if successCnt != len(vs) {
@@ -141,9 +152,14 @@ func doValidateCmd(ctx context.Context, logger logger, vs ...validators.Validato
 				break
 			}
 
+			// The short confirmation applies only when every validator reports it.
+			required := requiredSuccessPolls
+			if len(vs) != 0 && shortCnt == len(vs) {
+				required = shortConfirmationPolls + 1
+			}
 			consecutiveSuccessPolls++
-			if consecutiveSuccessPolls < requiredSuccessPolls {
-				remaining := requiredSuccessPolls - consecutiveSuccessPolls
+			if consecutiveSuccessPolls < required {
+				remaining := required - consecutiveSuccessPolls
 				logger.Println("")
 				logger.Printf("All validations are currently successful; waiting for %d additional successful poll(s) before completing.\n", remaining)
 				continue
@@ -155,18 +171,26 @@ func doValidateCmd(ctx context.Context, logger logger, vs ...validators.Validato
 	}
 }
 
-func validate(ctx context.Context, v validators.Validator, logger logger) (bool, error) {
+// shortConfirmer is a status that can report a short confirmation context.
+type shortConfirmer interface {
+	ShortConfirmation() bool
+}
+
+// validate reports whether the validator passed and whether its status allows
+// the short confirmation. A status that does not implement shortConfirmer never
+// allows it.
+func validate(ctx context.Context, v validators.Validator, logger logger) (ok bool, short bool, err error) {
 	defer debug(logger, "validator: "+v.Name())()
 
 	st, err := v.Validate(ctx)
 	if err != nil {
-		return false, fmt.Errorf("validation failed, err: %v", err)
+		return false, false, fmt.Errorf("validation failed, err: %v", err)
 	}
 
 	logger.Println(st.Detail())
 
-	if !st.IsSuccess() {
-		return false, nil
+	if sc, isShortConfirmer := st.(shortConfirmer); isShortConfirmer && sc.ShortConfirmation() {
+		short = true
 	}
-	return true, nil
+	return st.IsSuccess(), short, nil
 }

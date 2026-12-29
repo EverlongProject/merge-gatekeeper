@@ -33,6 +33,8 @@ If your CI dynamically generates follow-up jobs, Merge Gatekeeper can also be co
 
 If your CI registers its first status late, such as CircleCI with dynamic configuration, use `required-contexts` to name the statuses or checks that CI always posts. Merge Gatekeeper does not succeed until each of them exists on the ref and is green.
 
+Use `short-confirmation-contexts` and `short-confirmation-polls` to shorten the confirmation when a named context is present. Such a context shows that CI has posted the statuses it starts together, so only jobs that start later remain, and those post within seconds.
+
 ### Other validations
 
 We are currently considering additional validation controls such as:

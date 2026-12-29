@@ -165,6 +165,43 @@ func TestCreateValidator(t *testing.T) {
 			wantErr:           true,
 			wantErrSubstrings: []string{`"Merge-Gatekeeper" is the self job and cannot be a required context`},
 		},
+		"returns error listing empty short confirmation context entries": {
+			c: &mock.Client{},
+			opts: []Option{
+				WithGitHubOwnerAndRepo("test", "test-repo"),
+				WithGitHubRef("sha"),
+				WithSelfJob("job-01"),
+				WithShortConfirmationContexts("job-02,"),
+			},
+			want:              nil,
+			wantErr:           true,
+			wantErrSubstrings: []string{"short confirmation contexts contains empty entry at position 2"},
+		},
+		"returns error when a context is both a short confirmation context and ignored, ignoring case": {
+			c: &mock.Client{},
+			opts: []Option{
+				WithGitHubOwnerAndRepo("test", "test-repo"),
+				WithGitHubRef("sha"),
+				WithSelfJob("job-01"),
+				WithIgnoredJobs("job-02,job-03"),
+				WithShortConfirmationContexts("JOB-03"),
+			},
+			want:              nil,
+			wantErr:           true,
+			wantErrSubstrings: []string{`"JOB-03" is listed in both short confirmation contexts and ignored jobs`},
+		},
+		"returns error when a short confirmation context is the self job, ignoring case": {
+			c: &mock.Client{},
+			opts: []Option{
+				WithGitHubOwnerAndRepo("test", "test-repo"),
+				WithGitHubRef("sha"),
+				WithSelfJob("merge-gatekeeper"),
+				WithShortConfirmationContexts("job-04,Merge-Gatekeeper"),
+			},
+			want:              nil,
+			wantErr:           true,
+			wantErrSubstrings: []string{`"Merge-Gatekeeper" is the self job and cannot be a short confirmation context`},
+		},
 		"returns error when option is empty": {
 			c:       &mock.Client{},
 			want:    nil,
@@ -1636,5 +1673,96 @@ func Test_statusValidator_listStatuses_reuses_cached_dynamic_workflow_across_pol
 
 	if lookupCalls != 1 {
 		t.Fatalf("statusValidator.listStatuses() workflow lookup calls = %d, want 1", lookupCalls)
+	}
+}
+
+func Test_statusValidator_Validate_shortConfirmation(t *testing.T) {
+	newClient := func(statuses map[string]string, checkRuns map[string]string) *mock.Client {
+		return &mock.Client{
+			GetCombinedStatusFunc: func(ctx context.Context, owner, repo, ref string, opts *github.ListOptions) (*github.CombinedStatus, *github.Response, error) {
+				out := &github.CombinedStatus{}
+				for name, state := range statuses {
+					out.Statuses = append(out.Statuses, &github.RepoStatus{Context: stringPtr(name), State: stringPtr(state)})
+				}
+				return out, nil, nil
+			},
+			ListCheckRunsForRefFunc: func(ctx context.Context, owner, repo, ref string, opts *github.ListCheckRunsOptions) (*github.ListCheckRunsResults, *github.Response, error) {
+				out := &github.ListCheckRunsResults{}
+				for name, conclusion := range checkRuns {
+					run := &github.CheckRun{Name: stringPtr(name), Status: stringPtr("in_progress")}
+					if conclusion != "" {
+						run.Status = stringPtr(checkRunCompletedStatus)
+						run.Conclusion = stringPtr(conclusion)
+					}
+					out.CheckRuns = append(out.CheckRuns, run)
+				}
+				out.Total = ghapi.Int(len(out.CheckRuns))
+				return out, nil, nil
+			},
+		}
+	}
+
+	tests := map[string]struct {
+		short         string
+		statuses      map[string]string
+		checkRuns     map[string]string
+		wantShort     bool
+		wantSucceeded bool
+	}{
+		"a green short context is reported": {
+			short:         "ci/circleci: Workspace Checks",
+			statuses:      map[string]string{"lint": "success", "ci/circleci: Workspace Checks": "success"},
+			wantShort:     true,
+			wantSucceeded: true,
+		},
+		"a pending short context is reported and does not pass": {
+			short:     "ci/circleci: Workspace Checks",
+			statuses:  map[string]string{"lint": "success", "ci/circleci: Workspace Checks": "pending"},
+			wantShort: true,
+		},
+		"a short check run is matched case-insensitively": {
+			short:         "Verify Guards",
+			checkRuns:     map[string]string{"VERIFY GUARDS": "success"},
+			wantShort:     true,
+			wantSucceeded: true,
+		},
+		"one of several short contexts is enough": {
+			short:         "ci/circleci: Workspace Checks,ci/circleci: Verify Guards",
+			statuses:      map[string]string{"ci/circleci: Verify Guards": "success"},
+			wantShort:     true,
+			wantSucceeded: true,
+		},
+		"an absent short context is not reported": {
+			short:         "ci/circleci: Workspace Checks",
+			statuses:      map[string]string{"lint": "success"},
+			wantSucceeded: true,
+		},
+		"no short contexts configured is not reported": {
+			statuses:      map[string]string{"ci/circleci: Workspace Checks": "success"},
+			wantSucceeded: true,
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			v, err := CreateValidator(newClient(tt.statuses, tt.checkRuns),
+				WithGitHubOwnerAndRepo("test-owner", "test-repo"),
+				WithGitHubRef("sha"),
+				WithSelfJob("self-job"),
+				WithShortConfirmationContexts(tt.short),
+			)
+			if err != nil {
+				t.Fatalf("CreateValidator() error = %v", err)
+			}
+			got, err := v.Validate(context.Background())
+			if err != nil {
+				t.Fatalf("Validate() error = %v", err)
+			}
+			if got.IsSuccess() != tt.wantSucceeded {
+				t.Errorf("Validate() IsSuccess = %v, want %v", got.IsSuccess(), tt.wantSucceeded)
+			}
+			if short := got.(*status).ShortConfirmation(); short != tt.wantShort {
+				t.Errorf("Validate() ShortConfirmation = %v, want %v", short, tt.wantShort)
+			}
+		})
 	}
 }
