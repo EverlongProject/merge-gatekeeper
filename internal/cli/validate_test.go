@@ -241,6 +241,10 @@ func Test_validateCmd_rejectsInvalidRequiredContexts(t *testing.T) {
 			args:    []string{"--required-contexts=lint,Merge-Gatekeeper"},
 			wantErr: "is the self job and cannot be a required context",
 		},
+		"a short confirmation context that is the default self job": {
+			args:    []string{"--short-confirmation-contexts=lint,Merge-Gatekeeper"},
+			wantErr: "is the self job and cannot be a short confirmation context",
+		},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -248,10 +252,12 @@ func Test_validateCmd_rejectsInvalidRequiredContexts(t *testing.T) {
 			prevRepo, prevRef, prevSelf := ghRepo, ghRef, selfJobName
 			prevTimeout, prevInterval, prevPolls := timeoutSecond, validateInvalSecond, successConfirmationPolls
 			prevIgnored, prevRequired, prevDynamic := ignoredJobs, requiredContexts, ignoreDynamicGitHubWorkflows
+			prevShortContexts, prevShortPolls := shortConfirmationContexts, shortConfirmationPolls
 			defer func() {
 				ghRepo, ghRef, selfJobName = prevRepo, prevRef, prevSelf
 				timeoutSecond, validateInvalSecond, successConfirmationPolls = prevTimeout, prevInterval, prevPolls
 				ignoredJobs, requiredContexts, ignoreDynamicGitHubWorkflows = prevIgnored, prevRequired, prevDynamic
+				shortConfirmationContexts, shortConfirmationPolls = prevShortContexts, prevShortPolls
 			}()
 
 			cmd := validateCmd()
@@ -477,6 +483,125 @@ func Test_doValidateCmd_requiredContexts(t *testing.T) {
 				}
 			}
 			if tt.wantCalls != 0 && client.calls != tt.wantCalls {
+				t.Errorf("polls = %d, want %d", client.calls, tt.wantCalls)
+			}
+		})
+	}
+}
+
+func Test_doValidateCmd_shortConfirmation(t *testing.T) {
+	const checks = "ci/circleci: Workspace Checks"
+	tests := map[string]struct {
+		short                    string
+		polls                    []ghPoll
+		successConfirmationPolls uint
+		shortConfirmationPolls   uint
+		timeoutSecond            uint
+		wantErr                  string
+		wantCalls                int
+	}{
+		"a present short context completes after the short polls": {
+			short: checks,
+			polls: []ghPoll{
+				{statuses: map[string]string{setupJob: "success", checks: "success"}},
+			},
+			successConfirmationPolls: 3,
+			shortConfirmationPolls:   1,
+			timeoutSecond:            6,
+			wantCalls:                2,
+		},
+		"without a short context the full polls apply": {
+			short: checks,
+			polls: []ghPoll{
+				{statuses: map[string]string{setupJob: "success"}},
+			},
+			successConfirmationPolls: 3,
+			shortConfirmationPolls:   1,
+			timeoutSecond:            6,
+			wantCalls:                4,
+		},
+		"without short contexts configured the full polls apply": {
+			polls: []ghPoll{
+				{statuses: map[string]string{setupJob: "success", checks: "success"}},
+			},
+			successConfirmationPolls: 3,
+			shortConfirmationPolls:   1,
+			timeoutSecond:            6,
+			wantCalls:                4,
+		},
+		"a pending short context keeps the gate polling": {
+			short: checks,
+			polls: []ghPoll{
+				{statuses: map[string]string{setupJob: "success", checks: "pending"}},
+				{statuses: map[string]string{setupJob: "success", checks: "success"}},
+			},
+			successConfirmationPolls: 3,
+			shortConfirmationPolls:   1,
+			timeoutSecond:            6,
+			wantCalls:                3,
+		},
+		"a job that appears during the short polls resets the streak": {
+			short: checks,
+			polls: []ghPoll{
+				{statuses: map[string]string{setupJob: "success", checks: "success"}},
+				{statuses: map[string]string{setupJob: "success", checks: "success", "deploy": "pending"}},
+				{statuses: map[string]string{setupJob: "success", checks: "success", "deploy": "success"}},
+			},
+			successConfirmationPolls: 3,
+			shortConfirmationPolls:   1,
+			timeoutSecond:            6,
+			wantCalls:                4,
+		},
+		"zero short polls completes on the first green poll": {
+			short: checks,
+			polls: []ghPoll{
+				{statuses: map[string]string{setupJob: "success", checks: "success"}},
+			},
+			successConfirmationPolls: 3,
+			timeoutSecond:            6,
+			wantCalls:                1,
+		},
+		"short polls greater than the full polls is an error before any poll": {
+			short: checks,
+			polls: []ghPoll{
+				{statuses: map[string]string{setupJob: "success", checks: "success"}},
+			},
+			successConfirmationPolls: 1,
+			shortConfirmationPolls:   2,
+			timeoutSecond:            2,
+			wantErr:                  "short-confirmation-polls (2) must not be greater than success-confirmation-polls (1)",
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			prevPolls, prevShort, prevTimeout := successConfirmationPolls, shortConfirmationPolls, timeoutSecond
+			successConfirmationPolls, shortConfirmationPolls, timeoutSecond = tt.successConfirmationPolls, tt.shortConfirmationPolls, tt.timeoutSecond
+			defer func() {
+				successConfirmationPolls, shortConfirmationPolls, timeoutSecond = prevPolls, prevShort, prevTimeout
+			}()
+
+			client := newPollingClient(tt.polls...)
+			v, err := status.CreateValidator(client,
+				status.WithSelfJob(defaultSelfJobName),
+				status.WithGitHubOwnerAndRepo("owner", "repo"),
+				status.WithGitHubRef("sha"),
+				status.WithRequiredContexts(setupJob),
+				status.WithShortConfirmationContexts(tt.short),
+			)
+			if err != nil {
+				t.Fatalf("CreateValidator() error = %v", err)
+			}
+
+			err = doValidateCmd(context.Background(), &cobra.Command{}, v)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("doValidateCmd() error = %v, want %q", err, tt.wantErr)
+				}
+			} else if err != nil {
+				t.Fatalf("doValidateCmd() error = %v, want nil", err)
+			}
+			if client.calls != tt.wantCalls {
 				t.Errorf("polls = %d, want %d", client.calls, tt.wantCalls)
 			}
 		})

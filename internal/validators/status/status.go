@@ -14,6 +14,13 @@ type status struct {
 	ignoredDynamicWorkflows []ignoredDynamicWorkflowGroup
 	failedLookupChecks      []failedLookupCheck
 	succeeded               bool
+	shortConfirmation       bool
+}
+
+// ShortConfirmation reports whether a short confirmation context was present
+// on the ref in this poll, in any state.
+func (s *status) ShortConfirmation() bool {
+	return s.shortConfirmation
 }
 
 type ignoredDynamicWorkflowGroup struct {

@@ -53,19 +53,21 @@ type ignoredDynamicWorkflowResolution struct {
 }
 
 type statusValidator struct {
-	repo                         string
-	owner                        string
-	ref                          string
-	selfJobName                  string
-	ignoredJobs                  []string
-	ignoreDynamicGitHubWorkflows bool
-	optionErrs                   []error
-	ignoredJobsErrs              []error
-	requiredContexts             []string
-	requiredContextsErrs         []error
-	workflowRunByCheckSuiteCache map[int64]*github.WorkflowRun
-	ignoredDynamicWorkflowByJob  map[string]ignoredDynamicWorkflowResolution
-	client                       github.Client
+	repo                          string
+	owner                         string
+	ref                           string
+	selfJobName                   string
+	ignoredJobs                   []string
+	ignoreDynamicGitHubWorkflows  bool
+	optionErrs                    []error
+	ignoredJobsErrs               []error
+	requiredContexts              []string
+	requiredContextsErrs          []error
+	shortConfirmationContexts     []string
+	shortConfirmationContextsErrs []error
+	workflowRunByCheckSuiteCache  map[int64]*github.WorkflowRun
+	ignoredDynamicWorkflowByJob   map[string]ignoredDynamicWorkflowResolution
+	client                        github.Client
 }
 
 func CreateValidator(c github.Client, opts ...Option) (validators.Validator, error) {
@@ -107,12 +109,22 @@ func (sv *statusValidator) validateFields() error {
 	errs = append(errs, sv.optionErrs...)
 	errs = append(errs, sv.ignoredJobsErrs...)
 	errs = append(errs, sv.requiredContextsErrs...)
+	errs = append(errs, sv.shortConfirmationContextsErrs...)
 	for _, required := range sv.requiredContexts {
 		if containsJob(sv.ignoredJobs, required) {
 			errs = append(errs, fmt.Errorf("%q is listed in both required contexts and ignored jobs", required))
 		}
 		if strings.EqualFold(required, sv.selfJobName) {
 			errs = append(errs, fmt.Errorf("%q is the self job and cannot be a required context", required))
+		}
+	}
+	// The self job is always present, so it would shorten every confirmation.
+	for _, short := range sv.shortConfirmationContexts {
+		if containsJob(sv.ignoredJobs, short) {
+			errs = append(errs, fmt.Errorf("%q is listed in both short confirmation contexts and ignored jobs", short))
+		}
+		if strings.EqualFold(short, sv.selfJobName) {
+			errs = append(errs, fmt.Errorf("%q is the self job and cannot be a short confirmation context", short))
 		}
 	}
 
@@ -180,6 +192,13 @@ func (sv *statusValidator) Validate(ctx context.Context) (validators.Status, err
 		if !containsGhaJob(ghaStatuses, required) {
 			st.totalJobs = append(st.totalJobs, required)
 			missingRequired = true
+		}
+	}
+
+	for _, short := range sv.shortConfirmationContexts {
+		if containsGhaJob(ghaStatuses, short) {
+			st.shortConfirmation = true
+			break
 		}
 	}
 
